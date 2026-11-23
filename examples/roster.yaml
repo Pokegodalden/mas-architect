@@ -1,0 +1,40 @@
+agents:
+  - name: claude-opus
+    kind: llm
+    model: claude-opus-4-5
+    provider: anthropic
+    capabilities: [planning, architecture, review, security, coding, requirements]
+    strength: high
+    cost_tier: high
+    can_write: true
+    max_parallel: 3
+
+  - name: claude-code
+    kind: coding_agent
+    model: claude-sonnet-4-5
+    provider: anthropic
+    capabilities: [coding, testing, docs, devops, research, design]
+    strength: high
+    cost_tier: medium
+    can_write: true
+    max_parallel: 3
+
+  - name: gpt-5-mini
+    kind: llm
+    model: gpt-5-mini
+    provider: openai
+    capabilities: [review, testing, coding, research]
+    strength: medium
+    cost_tier: low
+    can_write: false
+    max_parallel: 6
+
+  - name: gemini-flash
+    kind: llm
+    model: gemini-2.5-flash
+    provider: google
+    capabilities: [research, docs, data]
+    strength: medium
+    cost_tier: low
+    can_write: false
+    max_parallel: 8
