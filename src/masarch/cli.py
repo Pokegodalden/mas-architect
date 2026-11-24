@@ -5,11 +5,9 @@ import argparse
 import sys
 from pathlib import Path
 
-import yaml
-
 from . import __version__
 from .engine import build_blueprint
-from .intake import load_overrides
+from .intake import MAX_IDEA_BYTES, load_overrides
 from .knowledge import FRAMEWORKS
 from .llm import LLMError, get_llm
 from .render import render_json, render_markdown, render_yaml
@@ -82,24 +80,22 @@ def _interactive_answers(bp) -> dict:
 def _cmd_plan(args: argparse.Namespace) -> int:
     try:
         llm = get_llm(args.provider, args.model)
-    except LLMError as e:
+        overrides = load_overrides(args.overrides)
+        idea_src = sys.stdin.read(MAX_IDEA_BYTES) if args.idea == "-" else args.idea
+        bp = build_blueprint(
+            idea_src,
+            agents_files=args.agents,
+            agents_text=args.agents_text,
+            do_discover=args.discover,
+            repo_path=args.repo,
+            overrides=overrides,
+            preferred_framework=args.framework,
+            critique=args.critique,
+            llm=llm,
+        )
+    except (LLMError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2
-
-    overrides = load_overrides(args.overrides)
-    idea_src = sys.stdin.read() if args.idea == "-" else args.idea
-
-    bp = build_blueprint(
-        idea_src,
-        agents_files=args.agents,
-        agents_text=args.agents_text,
-        do_discover=args.discover,
-        repo_path=args.repo,
-        overrides=overrides,
-        preferred_framework=args.framework,
-        critique=args.critique,
-        llm=llm,
-    )
 
     if args.interactive and bp.spec.open_questions:
         new_ov = _interactive_answers(bp)
@@ -125,13 +121,21 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         rendered = render_markdown(bp)
 
     if args.out:
-        Path(args.out).write_text(rendered)
+        out_path = Path(args.out)
+        if out_path.is_symlink():
+            print(f"Error: refusing to overwrite symlink: {out_path}", file=sys.stderr)
+            return 2
+        out_path.write_text(rendered)
         print(f"Wrote blueprint to {args.out}", file=sys.stderr)
     else:
         print(rendered)
 
     if args.scaffold:
-        files = generate_scaffold(bp, args.scaffold)
+        try:
+            files = generate_scaffold(bp, args.scaffold)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 2
         print(f"Generated {len(files)} scaffold files in {args.scaffold}/:", file=sys.stderr)
         for f in files:
             print(f"  - {f}", file=sys.stderr)
@@ -165,6 +169,9 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
 def _cmd_init_roster(args: argparse.Namespace) -> int:
     target = Path(args.out)
+    if target.is_symlink():
+        print(f"Refusing to overwrite symlink {target}", file=sys.stderr)
+        return 2
     if target.exists() and not args.force:
         print(f"Refusing to overwrite existing {target} (pass --force)", file=sys.stderr)
         return 1

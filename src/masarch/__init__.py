@@ -1,5 +1,5 @@
 """mas-architect: general multi-agent system planner & scaffolder."""
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .engine import build_blueprint
 from .llm import CallableLLM, get_llm

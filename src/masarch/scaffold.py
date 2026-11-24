@@ -1,16 +1,65 @@
 """Generate a runnable scaffold or starter config for the recommended framework."""
 from __future__ import annotations
 
+import os
 import pprint
 from pathlib import Path
 
 from .knowledge import ARCHITECTURES, FRAMEWORKS
-from .models import Blueprint
+from .models import Assignment, Blueprint
 from .render import render_markdown, render_mermaid, render_yaml
 
 
 def _slug(s: str) -> str:
     return "".join(c if c.isalnum() or c == "_" else "_" for c in s.lower()).strip("_") or "node"
+
+
+def _effective_writes(a: Assignment) -> bool:
+    """Only grant write authority when both the role requires writes and an assigned agent allows writes."""
+    return bool(a.role.writes and a.agent is not None and a.agent.can_write)
+
+
+def _safe_write(root: Path, rel: str, content: str, mode: int = 0o644) -> str:
+    """Write ``rel`` strictly inside ``root``, refusing path traversal and symlinks."""
+    if root.exists() and root.is_symlink():
+        raise ValueError(f"Refusing to write scaffold into symlinked directory: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+    root_resolved = root.resolve()
+
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+        raise ValueError(f"Unsafe relative scaffold path: {rel!r}")
+
+    cur = root
+    for part in rel_path.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to traverse symlink inside scaffold directory: {cur}")
+        cur.mkdir(exist_ok=True)
+
+    target = cur / rel_path.parts[-1]
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink inside scaffold directory: {target}")
+    if not target.parent.resolve().is_relative_to(root_resolved):
+        raise ValueError(f"Scaffold path escapes output directory: {target}")
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target, flags, mode)
+    fh_owned = False
+    try:
+        os.fchmod(fd, mode)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fh_owned = True
+        with fh:
+            fh.write(content)
+    except BaseException:
+        if not fh_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return str(rel_path)
 
 
 def _safe_header(s: str) -> str:
@@ -114,14 +163,14 @@ def _decisions_md(bp: Blueprint) -> str:
 
 
 def _role_prompts(bp: Blueprint, out_dir: Path) -> list[str]:
-    pdir = out_dir / "prompts"
-    pdir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
     for a in bp.assignments:
+        safe_key = _slug(a.role.key)
         ag = a.agent.name if a.agent else "Unassigned"
-        rw = "You MAY modify files on your assigned branch." if a.role.writes else "You are READ-ONLY. Do NOT modify repository files."
+        can_write = _effective_writes(a)
+        rw = "You MAY modify files on your assigned branch." if can_write else "You are READ-ONLY. Do NOT modify repository files."
         extra = ("\nIMPORTANT: You are a clean-context reviewer. Inspect ONLY the diff and SPEC.md; "
-                 "do not rely on the writer's reasoning history.\n") if "review" in a.role.key else ""
+                 "do not rely on the writer's reasoning history.\n") if "review" in safe_key else ""
         content = "\n".join([
             f"# Role: {a.role.title}",
             f"- Assigned agent: `{ag}`",
@@ -138,22 +187,20 @@ def _role_prompts(bp: Blueprint, out_dir: Path) -> list[str]:
             "- Read `SPEC.md`, `PLAN.md`, and `DECISIONS.md` before acting.",
             "",
         ])
-        path = pdir / f"{a.role.key}.md"
-        path.write_text(content)
-        written.append(str(path.relative_to(out_dir)))
+        written.append(_safe_write(out_dir, f"prompts/{safe_key}.md", content))
     return written
 
 
 def _langgraph_code(bp: Blueprint) -> str:
     roles_data = [
         {
-            "key": a.role.key,
+            "key": _slug(a.role.key),
             "title": a.role.title,
             "agent": a.agent.name if a.agent else "default",
             "model": _normalize_model_id(a.agent, "langgraph"),
-            "writes": a.role.writes,
+            "writes": _effective_writes(a),
             "autonomy": a.autonomy,
-            "clean_context": "review" in a.role.key,
+            "clean_context": "review" in _slug(a.role.key),
             "responsibilities": a.role.responsibilities,
         }
         for a in bp.assignments
@@ -174,6 +221,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from pathlib import Path
 from typing import TypedDict
 
@@ -198,8 +246,19 @@ class MASState(TypedDict):
 
 
 def _prompt(role_key: str) -> str:
+    if not re.fullmatch(r"[a-z0-9_]+", role_key):
+        return ""
     p = Path(__file__).parent / "prompts" / f"{{role_key}}.md"
-    return p.read_text() if p.exists() else ""
+    return p.read_text() if p.exists() and not p.is_symlink() else ""
+
+
+def _is_review_approved(text: str) -> bool:
+    """Strictly parse reviewer verdict so 'NOT APPROVED' / 'UNAPPROVED' never pass."""
+    upper = text.strip().upper()
+    if any(neg in upper for neg in ("NOT APPROVED", "UNAPPROVED", "DISAPPROVED", "CANNOT BE APPROVED", "REJECTED")):
+        return False
+    first_line = next((ln.strip() for ln in upper.splitlines() if ln.strip()), "")
+    return bool(re.match(r"^(?:STATUS\\s*:\\s*|VERDICT\\s*:\\s*)?APPROVED\\b", first_line))
 
 
 def run_dry(goal: str) -> MASState:
@@ -245,11 +304,11 @@ def build_graph():
             if role["clean_context"]:
                 # Clean-context reviewer sees ONLY the aggregated diff + SPEC.md, never writer chat history
                 spec = (Path(__file__).parent / "SPEC.md").read_text() if (Path(__file__).parent / "SPEC.md").exists() else ""
-                msg = f"SPEC:\\n{{spec[:4000]}}\\n\\nDIFF:\\n{{state['diff']}}\\n\\nRespond with APPROVED or list defects."
-                resp = llm.invoke([("system", sys_prompt), ("human", msg)]).content
-                passed = "APPROVED" in str(resp).upper()
+                msg = f"SPEC:\\n{{spec[:4000]}}\\n\\nDIFF:\\n{{state['diff']}}\\n\\nRespond on the first line with APPROVED or NOT APPROVED, followed by details."
+                resp = str(llm.invoke([("system", sys_prompt), ("human", msg)]).content)
+                passed = _is_review_approved(resp)
                 return {{
-                    "review_notes": str(resp),
+                    "review_notes": resp,
                     "review_round": state["review_round"] + 1,
                     "review_passed": passed,
                     "log": state["log"] + [f"[{{role['title']}}] round {{state['review_round'] + 1}} passed={{passed}}"],
@@ -271,6 +330,21 @@ def build_graph():
     for r in ROLES:
         graph.add_node(r["key"], make_node(r))
 
+    if HAS_REVIEW_LOOP:
+        def review_escalation_node(state: MASState) -> dict:
+            override = interrupt({{
+                "role": REVIEWER_KEY,
+                "action": "Max review rounds exhausted without approval; approve manual override?",
+                "notes": state["review_notes"],
+            }})
+            status = "approved by human override" if override else "halted (review failed)"
+            return {{
+                "review_passed": bool(override),
+                "log": state["log"] + [f"[review_escalation] {{status}}"],
+            }}
+
+        graph.add_node("review_escalation", review_escalation_node)
+
     keys = [r["key"] for r in ROLES]
     if keys:
         graph.add_edge(START, keys[0])
@@ -279,21 +353,35 @@ def build_graph():
                 nxt = b
                 route_map = {{w: w for w in WRITER_KEYS}}
                 route_map[nxt] = nxt
+                route_map["review_escalation"] = "review_escalation"
                 graph.add_conditional_edges(
                     REVIEWER_KEY,
-                    lambda s, _n=nxt: _n if (s["review_passed"] or s["review_round"] >= MAX_REVIEW_ROUNDS) else (s.get("last_writer") or WRITER_KEY),
+                    lambda s, _n=nxt: (
+                        _n if s["review_passed"]
+                        else ("review_escalation" if s["review_round"] >= MAX_REVIEW_ROUNDS else (s.get("last_writer") or WRITER_KEY))
+                    ),
                     route_map,
+                )
+                graph.add_conditional_edges(
+                    "review_escalation",
+                    lambda s, _n=nxt: _n if s["review_passed"] else END,
+                    {{nxt: nxt, END: END}},
                 )
             else:
                 graph.add_edge(a, b)
         if HAS_REVIEW_LOOP and keys[-1] == REVIEWER_KEY:
             route_map = {{w: w for w in WRITER_KEYS}}
             route_map[END] = END
+            route_map["review_escalation"] = "review_escalation"
             graph.add_conditional_edges(
                 REVIEWER_KEY,
-                lambda s: END if (s["review_passed"] or s["review_round"] >= MAX_REVIEW_ROUNDS) else (s.get("last_writer") or WRITER_KEY),
+                lambda s: (
+                    END if s["review_passed"]
+                    else ("review_escalation" if s["review_round"] >= MAX_REVIEW_ROUNDS else (s.get("last_writer") or WRITER_KEY))
+                ),
                 route_map,
             )
+            graph.add_edge("review_escalation", END)
         else:
             graph.add_edge(keys[-1], END)
 
@@ -325,13 +413,13 @@ def _crewai_code(bp: Blueprint) -> str:
     process = "hierarchical" if bp.architecture.key in ("orchestrator_worker", "hierarchical") else "sequential"
     roles_data = [
         {
-            "key": a.role.key,
+            "key": _slug(a.role.key),
             "title": a.role.title,
             "agent": a.agent.name if a.agent else "default",
             "model": _normalize_model_id(a.agent, "crewai"),
             "goal": "; ".join(a.role.responsibilities),
-            "human_input": a.autonomy <= 2 and a.role.writes,
-            "writes": a.role.writes,
+            "human_input": a.autonomy <= 2 and _effective_writes(a),
+            "writes": _effective_writes(a),
         }
         for a in bp.assignments
     ]
@@ -405,12 +493,12 @@ def _openai_agents_code(bp: Blueprint) -> str:
     use_handoffs = bp.architecture.key == "swarm"
     roles_data = [
         {
-            "key": a.role.key,
+            "key": _slug(a.role.key),
             "title": a.role.title,
             "agent": a.agent.name if a.agent else "default",
             "model": _normalize_model_id(a.agent, "openai_agents"),
             "instructions": "; ".join(a.role.responsibilities),
-            "writes": a.role.writes,
+            "writes": _effective_writes(a),
         }
         for a in bp.assignments
     ]
@@ -467,12 +555,12 @@ if __name__ == "__main__":
 def _plain_python_code(bp: Blueprint) -> str:
     roles_data = [
         {
-            "key": a.role.key,
+            "key": _slug(a.role.key),
             "title": a.role.title,
             "agent": a.agent.name if a.agent else "default",
-            "writes": a.role.writes,
+            "writes": _effective_writes(a),
             "autonomy": a.autonomy,
-            "clean_context": "review" in a.role.key,
+            "clean_context": "review" in _slug(a.role.key),
             "responsibilities": a.role.responsibilities,
         }
         for a in bp.assignments
@@ -490,11 +578,14 @@ import argparse
 from pathlib import Path
 
 ROLES = {pprint.pformat(roles_data, width=100)}
+_ALLOWED_FILES = {{"SPEC.md", "PLAN.md", "DECISIONS.md"}}
 
 
 def load_file(name: str) -> str:
+    if name not in _ALLOWED_FILES:
+        return ""
     p = Path(__file__).parent / name
-    return p.read_text() if p.exists() else ""
+    return p.read_text() if p.exists() and not p.is_symlink() else ""
 
 
 def run(goal: str, dry_run: bool = True) -> list[str]:
@@ -518,7 +609,8 @@ def run(goal: str, dry_run: bool = True) -> list[str]:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("goal", nargs="?", default="Deliver milestone 1")
-    ap.add_argument("--dry-run", action="store_true", default=True)
+    ap.add_argument("--dry-run", dest="dry_run", action="store_true", default=True)
+    ap.add_argument("--live", dest="dry_run", action="store_false", help="Prompt interactively at human approval gates")
     args = ap.parse_args()
     for line in run(args.goal, dry_run=args.dry_run):
         print(line)
@@ -542,11 +634,10 @@ def _cli_orchestration_files(bp: Blueprint, out_dir: Path) -> list[str]:
     for a in bp.assignments:
         ag = a.agent.name if a.agent else "Unassigned"
         agents_md.append(f"- **{a.role.title}** (`{ag}`, `{a.autonomy_label}`): {'; '.join(a.role.responsibilities)}")
-        if a.role.writes:
+        if _effective_writes(a):
             writers.append(_slug(a.role.key))
     agents_md += ["", "## Global Gates"] + [f"- {g}" for g in bp.global_gates] + [""]
-    (out_dir / "AGENTS.md").write_text("\n".join(agents_md))
-    written.append("AGENTS.md")
+    written.append(_safe_write(out_dir, "AGENTS.md", "\n".join(agents_md)))
 
     # Idempotent helper script for isolated git worktrees per writer role
     wt_lines = [
@@ -554,28 +645,29 @@ def _cli_orchestration_files(bp: Blueprint, out_dir: Path) -> list[str]:
         "# Create one isolated git worktree per writing role to avoid parallel edit conflicts.",
         "set -euo pipefail",
         'BASE_BRANCH="${1:-main}"',
+        'if [[ "$BASE_BRANCH" == -* ]] || ! git check-ref-format --branch "$BASE_BRANCH" >/dev/null 2>&1; then',
+        '  echo "Error: invalid base branch ref: $BASE_BRANCH" >&2',
+        "  exit 1",
+        "fi",
     ]
     for w in writers or ["coder"]:
         wt_lines.append(
             f'if [ -d "../wt-{w}" ]; then echo "Worktree ../wt-{w} already exists, skipping."; '
-            f'else git worktree add -B "agent/{w}" "../wt-{w}" "$BASE_BRANCH"; fi'
+            f'else git worktree add -B "agent/{w}" -- "../wt-{w}" "$BASE_BRANCH"; fi'
         )
     wt_lines.append('echo "Worktrees ready."')
-    wt_path = out_dir / "worktrees.sh"
-    wt_path.write_text("\n".join(wt_lines) + "\n")
-    wt_path.chmod(0o755)
-    written.append("worktrees.sh")
+    written.append(_safe_write(out_dir, "worktrees.sh", "\n".join(wt_lines) + "\n", mode=0o755))
     return written
 
 
 def _roles_brief(bp: Blueprint, framework: str = "pydantic_ai") -> list[dict]:
     return [
         {
-            "key": a.role.key,
+            "key": _slug(a.role.key),
             "title": a.role.title,
             "agent": a.agent.name if a.agent else "default",
             "model": _normalize_model_id(a.agent, framework),
-            "writes": a.role.writes,
+            "writes": _effective_writes(a),
             "autonomy": a.autonomy,
             "instructions": "; ".join(a.role.responsibilities),
         }
@@ -596,14 +688,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 from pathlib import Path
 
 ROLES = {pprint.pformat(roles_data, width=100)}
 
 
 def _prompt(key: str) -> str:
+    if not re.fullmatch(r"[a-z0-9_]+", key):
+        return ""
     p = Path(__file__).parent / "prompts" / f"{{key}}.md"
-    return p.read_text() if p.exists() else ""
+    return p.read_text() if p.exists() and not p.is_symlink() else ""
 
 
 async def run_live(goal: str) -> str:
@@ -650,14 +745,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 from pathlib import Path
 
 ROLES = {pprint.pformat(roles_data, width=100)}
 
 
 def _prompt(key: str) -> str:
+    if not re.fullmatch(r"[a-z0-9_]+", key):
+        return ""
     p = Path(__file__).parent / "prompts" / f"{{key}}.md"
-    return p.read_text() if p.exists() else ""
+    return p.read_text() if p.exists() and not p.is_symlink() else ""
 
 
 async def run_live(goal: str) -> None:
@@ -671,8 +769,14 @@ async def run_live(goal: str) -> None:
         )
         for r in ROLES[1:]
     }}
+    lead_tools = (
+        ["Read", "Grep", "Glob", "Task"]
+        if not ROLES[0]["writes"]
+        else ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "Task"]
+    )
     opts = ClaudeAgentOptions(
         system_prompt=_prompt(ROLES[0]["key"]) or ROLES[0]["instructions"],
+        allowed_tools=lead_tools,
         agents=subagents,
         permission_mode="default",
     )
@@ -706,14 +810,17 @@ Run dry-run (no API keys needed):
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 ROLES = {pprint.pformat(roles_data, width=100)}
 
 
 def _prompt(key: str) -> str:
+    if not re.fullmatch(r"[a-z0-9_]+", key):
+        return ""
     p = Path(__file__).parent / "prompts" / f"{{key}}.md"
-    return p.read_text() if p.exists() else ""
+    return p.read_text() if p.exists() and not p.is_symlink() else ""
 
 
 def build_root_agent():
@@ -807,11 +914,11 @@ if (process.argv.includes("--dry-run")) {{
 // Instantiate each role from ROLES using prompts/<key>.md as instructions.
 console.log(`Configured ${{ROLES.length}} Mastra agents. See mas.yaml and prompts/.`);
 '''
-    (out_dir / "package.json").write_text(json.dumps(pkg, indent=2) + "\n")
-    src = out_dir / "src"
-    src.mkdir(parents=True, exist_ok=True)
-    (src / "index.ts").write_text(ts)
-    return ["package.json", "src/index.ts"]
+    written = [
+        _safe_write(out_dir, "package.json", json.dumps(pkg, indent=2) + "\n"),
+        _safe_write(out_dir, "src/index.ts", ts),
+    ]
+    return written
 
 
 def _env_example(bp: Blueprint) -> str:
@@ -833,6 +940,21 @@ _SCAFFOLD_GITIGNORE = """__pycache__/
 .venv/
 venv/
 .env
+.env.*
+!.env.example
+node_modules/
+dist/
+.pytest_cache/
+"""
+
+_SCAFFOLD_DOCKERIGNORE = """.git
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+venv/
 node_modules/
 dist/
 .pytest_cache/
@@ -846,15 +968,18 @@ def _scaffold_dockerfile(fw_key: str) -> str:
             "WORKDIR /app",
             "COPY package.json ./",
             "RUN npm install",
-            "COPY . .",
+            "COPY --chown=node:node . .",
+            "USER node",
             'CMD ["npm", "run", "dry-run"]',
             "",
         ])
     return "\n".join([
         "FROM python:3.12-slim",
+        "RUN useradd --create-home --uid 10001 appuser",
         "WORKDIR /app",
-        "COPY . .",
+        "COPY --chown=appuser:appuser . .",
         "RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi",
+        "USER appuser",
         'CMD ["python", "main.py", "--dry-run"]',
         "",
     ])
@@ -866,14 +991,13 @@ def generate_scaffold(bp: Blueprint, out_dir: str | Path) -> list[str]:
     Returns the list of generated relative file paths.
     """
     out = Path(out_dir)
+    if out.exists() and out.is_symlink():
+        raise ValueError(f"Refusing to write scaffold into symlinked directory: {out}")
     out.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
 
     def save(rel: str, content: str) -> None:
-        p = out / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
-        written.append(rel)
+        written.append(_safe_write(out, rel, content))
 
     save("mas.yaml", render_yaml(bp))
     save("BLUEPRINT.md", render_markdown(bp))
@@ -920,6 +1044,7 @@ def generate_scaffold(bp: Blueprint, out_dir: str | Path) -> list[str]:
             save("requirements.txt", "\n".join(fw_info.pip.split()) + "\n")
 
     if fw_key != "cli_orchestration":
+        save(".dockerignore", _SCAFFOLD_DOCKERIGNORE)
         save("Dockerfile", _scaffold_dockerfile(fw_key))
 
     readme = [

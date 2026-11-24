@@ -17,14 +17,31 @@ def _truncate(text: str, limit: int = 95) -> str:
     return cut + "…"
 
 
+_MERMAID_RESERVED = {
+    "end", "subgraph", "graph", "flowchart", "click",
+    "style", "classdef", "linkstyle", "direction", "class", "callback",
+}
+
+
 def _mermaid_id(key: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_]", "_", key)
+    cleaned = re.sub(r"[^a-zA-Z0-9_]", "_", key).strip("_") or "node"
+    if cleaned[0].isdigit() or cleaned.lower() in _MERMAID_RESERVED:
+        return f"role_{cleaned}"
+    return cleaned
 
 
 def _mermaid_escape(text: str) -> str:
-    """Sanitize dynamic strings interpolated inside Mermaid double-quoted labels."""
-    cleaned = text.replace("\r", " ").replace("\n", " ").replace('"', "'")
-    cleaned = cleaned.replace("<", "&lt;").replace(">", "&gt;")
+    """Sanitize dynamic strings interpolated inside Mermaid double-quoted node or edge labels."""
+    cleaned = text.replace("\x00", "").replace("\r", " ").replace("\n", " ")
+    cleaned = cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    cleaned = cleaned.replace('"', "'").replace("`", "'").replace("|", "&#124;")
+    return cleaned
+
+
+def _md_cell(text: str) -> str:
+    """Sanitize dynamic strings placed inside Markdown table cells."""
+    cleaned = text.replace("\x00", "").replace("\r", " ").replace("\n", " ")
+    cleaned = cleaned.replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|")
     return cleaned
 
 
@@ -41,7 +58,8 @@ def render_mermaid(bp: Blueprint) -> str:
         role_title = _mermaid_escape(a.role.title)
         count_tag = f" ×{a.role.count}" if a.role.count > 1 else ""
         rw = "RW" if a.role.writes else "RO"
-        label = f"{role_title}{count_tag}<br/><i>{ag_name}</i> [{rw} | {a.autonomy_label}]"
+        autonomy_lbl = _mermaid_escape(a.autonomy_label)
+        label = f"{role_title}{count_tag}<br/><i>{ag_name}</i> [{rw} | {autonomy_lbl}]"
         lines.append(f'    {nid}["{label}"]')
 
     for e in bp.edges:
@@ -55,6 +73,16 @@ def render_mermaid(bp: Blueprint) -> str:
     return "\n".join(lines)
 
 
+def _md_inline(text: str) -> str:
+    """Escape raw HTML tags in dynamic Markdown prose while preserving readable text."""
+    return text.replace("\x00", "").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _md_code(text: str) -> str:
+    """Sanitize dynamic strings placed inside single-backtick Markdown code spans."""
+    return _md_inline(text).replace("`", "'").replace("\r", " ").replace("\n", " ")
+
+
 def render_markdown(bp: Blueprint) -> str:
     p = bp.profile
     arch = bp.architecture
@@ -64,26 +92,26 @@ def render_markdown(bp: Blueprint) -> str:
     runner_up = bp.architectures[1] if len(bp.architectures) > 1 else None
 
     out: list[str] = []
-    out.append(f"# MAS Blueprint: {bp.spec.title}\n")
+    out.append(f"# MAS Blueprint: {_md_inline(bp.spec.title)}\n")
     out.append(
         f"- **Idea maturity:** `{p.maturity.value}` | **Size:** `{p.size.value}` | "
         f"**Parallelizability:** `{p.parallelizability.value}` | **Risk:** `{p.risk.value}` | "
-        f"**Reasoning mode:** `{bp.llm_used}`"
+        f"**Reasoning mode:** `{_md_code(bp.llm_used)}`"
     )
     if p.project_types or p.languages:
         out.append(
-            f"- **Types:** {', '.join(p.project_types) or '—'} | "
-            f"**Languages:** {', '.join(p.languages) or 'unspecified'} | "
-            f"**Components:** {', '.join(p.components) or '—'}"
+            f"- **Types:** {_md_inline(', '.join(p.project_types)) or '—'} | "
+            f"**Languages:** {_md_inline(', '.join(p.languages)) or 'unspecified'} | "
+            f"**Components:** {_md_inline(', '.join(p.components)) or '—'}"
         )
     if p.compliance:
-        out.append(f"- **Compliance:** {', '.join(p.compliance)}")
+        out.append(f"- **Compliance:** {_md_inline(', '.join(p.compliance))}")
     out.append("")
 
     if bp.warnings:
         out.append("## Warnings")
         for w in bp.warnings:
-            out.append(f"- ⚠️ {w}")
+            out.append(f"- ⚠️ {_md_inline(w)}")
         out.append("")
 
     # 1. Architecture
@@ -95,9 +123,9 @@ def render_markdown(bp: Blueprint) -> str:
 
     out.append("**Why this fits:**")
     for r in arch.reasons:
-        out.append(f"- ✅ {r}")
+        out.append(f"- ✅ {_md_inline(r)}")
     for pen in arch.penalties:
-        out.append(f"- ⚠️ {pen}")
+        out.append(f"- ⚠️ {_md_inline(pen)}")
     out.append("")
 
     out.append("**Key tradeoffs:**")
@@ -111,8 +139,8 @@ def render_markdown(bp: Blueprint) -> str:
     out.append("| Architecture | Score | Top reason |")
     out.append("|---|---:|---|")
     for s in bp.architectures:
-        top_r = (s.reasons[0] if s.reasons else (s.penalties[0] if s.penalties else "—"))
-        out.append(f"| {s.name} | {s.score:.0f} | {top_r} |")
+        top_r = _md_cell(s.reasons[0] if s.reasons else (s.penalties[0] if s.penalties else "—"))
+        out.append(f"| {_md_cell(s.name)} | {s.score:.0f} | {top_r} |")
     out.append("")
 
     # 2. Topology diagram
@@ -126,26 +154,26 @@ def render_markdown(bp: Blueprint) -> str:
     out.append("| Role | Assigned Agent | Access | Autonomy | Approval Gates |")
     out.append("|---|---|---|---|---|")
     for a in bp.assignments:
-        ag = a.agent.name if a.agent else "*Unassigned*"
+        ag = _md_cell(a.agent.name) if a.agent else "*Unassigned*"
         rw = "Write" if a.role.writes else "Read-only"
         cnt = f" (×{a.role.count})" if a.role.count > 1 else ""
-        gates = "; ".join(a.gates)
-        out.append(f"| **{a.role.title}**{cnt} | {ag} | {rw} | `{a.autonomy_label}` | {gates} |")
+        gates = _md_cell("; ".join(a.gates))
+        out.append(f"| **{_md_cell(a.role.title)}**{cnt} | {ag} | {rw} | `{_md_cell(a.autonomy_label)}` | {gates} |")
     out.append("")
 
     for a in bp.assignments:
-        ag = a.agent.name if a.agent else "Unassigned"
+        ag = _md_code(a.agent.name) if a.agent else "Unassigned"
         desc = AUTONOMY_LEVELS[a.autonomy][1] if a.role.writes else AUTONOMY_RO_DESC[a.autonomy]
-        out.append(f"### {a.role.title} → `{ag}` ({a.autonomy_label})")
-        out.append(f"- *Responsibilities:* {'; '.join(a.role.responsibilities)}")
+        out.append(f"### {_md_inline(a.role.title)} → `{ag}` ({_md_inline(a.autonomy_label)})")
+        out.append(f"- *Responsibilities:* {_md_inline('; '.join(a.role.responsibilities))}")
         if a.rationale:
-            out.append(f"- *Why this agent:* {'; '.join(a.rationale)}")
+            out.append(f"- *Why this agent:* {_md_inline('; '.join(a.rationale))}")
         out.append(f"- *Autonomy meaning:* {desc}")
         out.append("")
 
     out.append("### Global Safety & Approval Gates")
     for g in bp.global_gates:
-        out.append(f"- {g}")
+        out.append(f"- {_md_inline(g)}")
     out.append("")
 
     # 4. Framework
@@ -157,9 +185,9 @@ def render_markdown(bp: Blueprint) -> str:
         out.append(f"- Install: `pip install {fw_info.pip}`")
     out.append("")
     for r in fw.reasons:
-        out.append(f"- ✅ {r}")
+        out.append(f"- ✅ {_md_inline(r)}")
     for pen in fw.penalties:
-        out.append(f"- ⚠️ {pen}")
+        out.append(f"- ⚠️ {_md_inline(pen)}")
     out.append("")
 
     out.append("**Alternatives considered:**\n")
@@ -175,20 +203,20 @@ def render_markdown(bp: Blueprint) -> str:
         out.append("### Cost & Token Profile")
         out.append(f"- **Estimated relative token budget:** `{bp.cost_profile.get('relative_token_multiplier', '—')}`")
         for tip in bp.cost_profile.get("routing_tips", []):
-            out.append(f"- {tip}")
+            out.append(f"- {_md_inline(tip)}")
         out.append("")
 
     # 4c. Optional LLM Critique
     if bp.critique_notes:
         out.append("### Architect Critique (LLM Review)")
         for note in bp.critique_notes:
-            out.append(f"- {note}")
+            out.append(f"- {_md_inline(note)}")
         out.append("")
 
     # 5. Normalized spec
     sp = bp.spec
     out.append("## 5. Normalized Project Spec (Gap-Filled PRD)\n")
-    out.append(f"**Problem:** {sp.problem}\n")
+    out.append(f"**Problem:** {_md_inline(sp.problem)}\n")
     for title, items in [
         ("Target users", sp.target_users),
         ("Goals", sp.goals),
@@ -201,7 +229,7 @@ def render_markdown(bp: Blueprint) -> str:
         if items:
             out.append(f"**{title}:**")
             for item in items:
-                out.append(f"- {item}")
+                out.append(f"- {_md_inline(item)}")
             out.append("")
 
     # 6. Clarifying questions
@@ -209,11 +237,11 @@ def render_markdown(bp: Blueprint) -> str:
         out.append("## 6. Clarifying Questions")
         out.append("Answering these will tighten the blueprint (run with `--interactive` or pass `--overrides`):\n")
         for i, q in enumerate(sp.open_questions, 1):
-            opts = " | ".join(q.options.keys()) if q.options else "free-text"
-            out.append(f"{i}. **{q.text}**")
+            opts = " | ".join(_md_inline(str(k)) for k in q.options.keys()) if q.options else "free-text"
+            out.append(f"{i}. **{_md_inline(q.text)}**")
             out.append(f"   - *Options:* {opts}")
             if q.why:
-                out.append(f"   - *Why it matters:* {q.why}")
+                out.append(f"   - *Why it matters:* {_md_inline(q.why)}")
         out.append("")
 
     # 7. Evidence notes

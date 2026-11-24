@@ -12,6 +12,7 @@ import random
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Protocol
 
@@ -28,6 +29,10 @@ KEY_ENV = {
 }
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_LLM_RESPONSE_BYTES = 2_097_152
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SECRET_TOKEN_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{10,})\b")
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class LLMError(RuntimeError):
@@ -35,9 +40,57 @@ class LLMError(RuntimeError):
 
 
 class LLM(Protocol):
-    name: str
+    @property
+    def name(self) -> str: ...
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]: ...
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects on authenticated LLM calls so API keys never leak across origins."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Refusing HTTP {code} redirect on authenticated LLM request", headers, fp
+        )
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _validate_endpoint_url(url: str) -> str:
+    if not url or any(ord(c) < 33 or ord(c) == 127 for c in url):
+        raise LLMError("Invalid LLM endpoint URL (contains whitespace or control characters)")
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if parsed.username or parsed.password:
+        raise LLMError("LLM endpoint URL must not embed userinfo credentials")
+    if not host:
+        raise LLMError(f"LLM endpoint URL missing hostname: {url!r}")
+    if scheme == "https":
+        return url
+    if scheme == "http" and (host in _LOOPBACK_HOSTS or os.environ.get("MASARCH_ALLOW_INSECURE_HTTP") == "1"):
+        return url
+    raise LLMError(
+        f"Refusing insecure or unsupported URL scheme {scheme!r} for host {host!r} "
+        "(use https://, loopback http://localhost, or set MASARCH_ALLOW_INSECURE_HTTP=1)"
+    )
+
+
+def _validate_model_id(model: str) -> str:
+    cleaned = model.strip()
+    if not _MODEL_ID_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise LLMError(f"Invalid model identifier {model!r}")
+    return cleaned
+
+
+def _redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
+    out = _SECRET_TOKEN_RE.sub("[REDACTED]", text)
+    for sec in extra_secrets or []:
+        if sec and len(sec) >= 6:
+            out = out.replace(sec, "[REDACTED]")
+    return out
 
 
 def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
@@ -51,6 +104,8 @@ def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
 
 
 def _post(url: str, payload: dict, headers: dict[str, str], timeout: int = 120, retries: int = 3) -> dict:
+    _validate_endpoint_url(url)
+    secret_vals = list(headers.values())
     data_bytes = json.dumps(payload).encode()
     last_err: Exception | None = None
     for attempt in range(retries):
@@ -58,10 +113,17 @@ def _post(url: str, payload: dict, headers: dict[str, str], timeout: int = 120, 
             url, data=data_bytes, headers={"content-type": "application/json", **headers}, method="POST"
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode())
+            with _OPENER.open(req, timeout=timeout) as resp:
+                raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_LLM_RESPONSE_BYTES:
+                    raise LLMError("LLM response exceeded maximum size limit (2 MiB)")
+                parsed = json.loads(raw.decode())
+                if not isinstance(parsed, dict):
+                    raise LLMError("LLM HTTP response payload was not a JSON object")
+                return parsed
         except urllib.error.HTTPError as e:
-            body = e.read().decode(errors="replace")[:500]
+            body_bytes = e.read(4096) if getattr(e, "fp", None) is not None else b""
+            body = _redact_secrets(body_bytes.decode(errors="replace")[:500] or str(e.reason), secret_vals)
             last_err = LLMError(f"HTTP {e.code} from {url}: {body}")
             if e.code in RETRYABLE_STATUS and attempt + 1 < retries:
                 ra = e.headers.get("Retry-After") if e.headers else None
@@ -69,7 +131,8 @@ def _post(url: str, payload: dict, headers: dict[str, str], timeout: int = 120, 
                 continue
             raise last_err from e
         except urllib.error.URLError as e:
-            last_err = LLMError(f"Network error calling {url}: {e.reason}")
+            reason = _redact_secrets(str(e.reason), secret_vals)
+            last_err = LLMError(f"Network error calling {url}: {reason}")
             if attempt + 1 < retries:
                 time.sleep(_retry_delay(attempt))
                 continue
@@ -84,22 +147,32 @@ def extract_json(text: str) -> dict[str, Any]:
     if fence:
         text = fence.group(1).strip()
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start != -1 and end > start:
-            return json.loads(text[start:end + 1])
-        raise LLMError(f"Model did not return JSON: {text[:200]}")
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start:end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError as e:
+            raise LLMError(f"Model returned invalid JSON object: {text[:200]}") from e
+    raise LLMError(f"Model did not return a JSON object: {text[:200]}")
 
 
 class _Base:
     provider = ""
 
     def __init__(self, model: str | None = None, api_key: str | None = None):
-        self.model = model or os.environ.get("MASARCH_MODEL") or DEFAULT_MODELS[self.provider]
-        self.api_key = api_key or next((os.environ[k] for k in KEY_ENV[self.provider] if os.environ.get(k)), None)
-        if not self.api_key:
+        raw_model = model or os.environ.get("MASARCH_MODEL") or DEFAULT_MODELS[self.provider]
+        self.model: str = _validate_model_id(raw_model)
+        resolved_key = api_key or next((os.environ[k] for k in KEY_ENV[self.provider] if os.environ.get(k)), None)
+        if not resolved_key:
             raise LLMError(f"No API key for {self.provider} (set one of {', '.join(KEY_ENV[self.provider])})")
+        self.api_key: str = resolved_key
 
     @property
     def name(self) -> str:
@@ -140,7 +213,8 @@ class GeminiLLM(_Base):
     provider = "gemini"
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        safe_model = urllib.parse.quote(self.model, safe="._-")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
         data = _post(
             url,
             {"systemInstruction": {"parts": [{"text": system}]},
@@ -163,7 +237,11 @@ class CallableLLM:
         return out if isinstance(out, dict) else extract_json(str(out))
 
 
-PROVIDERS = {"anthropic": AnthropicLLM, "openai": OpenAILLM, "gemini": GeminiLLM}
+PROVIDERS: dict[str, Callable[[str | None], LLM]] = {
+    "anthropic": AnthropicLLM,
+    "openai": OpenAILLM,
+    "gemini": GeminiLLM,
+}
 
 
 def get_llm(provider: str = "auto", model: str | None = None) -> LLM | None:

@@ -74,18 +74,42 @@ class ProjectProfile:
 
     def set(self, name: str, value: Any, source: str) -> None:
         """Set a field (coercing enums) and record where the value came from."""
+        if name not in PROFILE_FIELDS:
+            raise ValueError(f"Unknown profile field: {name!r}")
         current = getattr(self, name)
         if isinstance(current, Level):
-            value = value if isinstance(value, Level) else Level(str(value).lower())
+            if not isinstance(value, (Level, str)):
+                raise ValueError(f"Expected Level or str for {name!r}, got {type(value).__name__}")
+            value = value if isinstance(value, Level) else Level(value.strip().lower())
         elif isinstance(current, Maturity):
-            value = value if isinstance(value, Maturity) else Maturity(str(value).lower())
-        elif isinstance(current, list) and isinstance(value, str):
-            value = [v.strip() for v in value.split(",") if v.strip()]
+            if not isinstance(value, (Maturity, str)):
+                raise ValueError(f"Expected Maturity or str for {name!r}, got {type(value).__name__}")
+            value = value if isinstance(value, Maturity) else Maturity(value.strip().lower())
+        elif isinstance(current, list):
+            if isinstance(value, str):
+                items = [v.replace("\x00", "").strip()[:80] for v in value.split(",")]
+                value = [v for v in items if v][:50]
+            elif isinstance(value, (list, tuple)):
+                if any(not isinstance(v, str) for v in value):
+                    raise ValueError(f"Expected list of strings for {name!r}")
+                items = [v.replace("\x00", "").strip()[:80] for v in value]
+                value = [v for v in items if v][:50]
+            else:
+                raise ValueError(f"Expected list or comma-separated str for {name!r}")
+        elif isinstance(current, str):
+            if not isinstance(value, str):
+                raise ValueError(f"Expected str for {name!r}, got {type(value).__name__}")
+            value = value.replace("\x00", "")[:1000]
         setattr(self, name, value)
         self.provenance[name] = source
 
     def assumed_fields(self) -> list[str]:
         return [k for k, v in self.provenance.items() if v in ("default", "heuristic")]
+
+
+PROFILE_FIELDS: frozenset[str] = frozenset(
+    f.name for f in fields(ProjectProfile) if f.name != "provenance"
+)
 
 
 @dataclass
