@@ -653,36 +653,15 @@ def global_gates(profile: ProjectProfile, arch: str, overlays: list[str]) -> lis
     return gates
 
 
-def estimate_cost_profile(arch: str, overlays: list[str], assignments: list[Assignment]) -> dict[str, Any]:
-    """Rough relative token multiplier vs a single-agent chat + routing tips."""
-    base_mult = {
-        "single_agent": 1.5,
-        "sequential_pipeline": 4.0,
-        "orchestrator_worker": 7.0,
-        "hierarchical": 12.0,
-        "swarm": 15.0,
-    }.get(arch, 5.0)
-    if "generator_verifier" in overlays:
-        base_mult += 1.5
-    if "ensemble" in overlays:
-        base_mult *= 2.0
-
-    high_cost_roles = [a.role.title for a in assignments if a.agent and a.agent.cost_tier == Level.HIGH]
-    low_cost_roles = [a.role.title for a in assignments if a.agent and a.agent.cost_tier == Level.LOW]
-    tips: list[str] = []
-    if high_cost_roles and low_cost_roles:
-        tips.append(f"Use expensive frontier models only for: {', '.join(high_cost_roles[:3])}.")
-        tips.append(f"Offload high-volume steps to low-cost models: {', '.join(low_cost_roles[:3])}.")
-    elif high_cost_roles:
-        tips.append("All roles currently use mid/high-cost models; add a low-cost model (e.g. Flash/Mini/Haiku) for research & test runs.")
-    if "generator_verifier" in overlays:
-        tips.append("Cap review loops at 2 iterations to prevent unbounded token burn.")
-    return {
-        "relative_token_multiplier": f"~{base_mult:.1f}x single-agent chat",
-        "high_cost_roles": high_cost_roles,
-        "low_cost_roles": low_cost_roles,
-        "routing_tips": tips,
-    }
+def estimate_cost_profile(
+    arch: str,
+    overlays: list[str],
+    assignments: list[Assignment],
+    spec: Any = None,
+) -> dict[str, Any]:
+    """Compute relative token multiplier, per-role token counts, and USD milestone range."""
+    from .cost import estimate_cost_details
+    return estimate_cost_details(arch, overlays, assignments, spec)
 
 
 def llm_critique(bp: Blueprint, llm: LLM) -> list[str]:
@@ -776,7 +755,7 @@ def build_blueprint(
 
     # 7. Global gates & cost profile
     gates = global_gates(profile, arch_key, overlays)
-    cost = estimate_cost_profile(arch_key, overlays, assignments)
+    cost = estimate_cost_profile(arch_key, overlays, assignments, spec)
 
     bp = Blueprint(
         profile=profile, spec=spec, roster=roster,
