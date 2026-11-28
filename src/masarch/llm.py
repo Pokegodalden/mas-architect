@@ -20,17 +20,21 @@ DEFAULT_MODELS = {
     "anthropic": "claude-sonnet-4-5",
     "openai": "gpt-4.1-mini",
     "gemini": "gemini-2.5-flash",
+    "openrouter": "anthropic/claude-sonnet-4-5",
+    "ollama": "qwen3:8b",
+    "openai_compat": "gpt-4.1-mini",
 }
 
 KEY_ENV = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
 }
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 MAX_LLM_RESPONSE_BYTES = 2_097_152
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _SECRET_TOKEN_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{10,})\b")
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
@@ -212,6 +216,11 @@ class OpenAILLM(_Base):
 class GeminiLLM(_Base):
     provider = "gemini"
 
+    def __init__(self, model: str | None = None, api_key: str | None = None):
+        super().__init__(model=model, api_key=api_key)
+        if "/" in self.model:
+            raise LLMError(f"Invalid Gemini model identifier {self.model!r}")
+
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
         safe_model = urllib.parse.quote(self.model, safe="._-")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:generateContent"
@@ -226,11 +235,86 @@ class GeminiLLM(_Base):
         return extract_json("".join(p.get("text", "") for p in parts))
 
 
+class OpenRouterLLM(_Base):
+    provider = "openrouter"
+
+    def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        base = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+        data = _post(
+            f"{base}/chat/completions",
+            {"model": self.model, "temperature": 0, "response_format": {"type": "json_object"},
+             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
+            {"authorization": f"Bearer {self.api_key}"},
+        )
+        return extract_json(data["choices"][0]["message"]["content"])
+
+
+class OllamaLLM:
+    """Local Ollama OpenAI-compatible client (no API key required)."""
+
+    provider = "ollama"
+
+    def __init__(self, model: str | None = None, base_url: str | None = None):
+        raw_model = model or os.environ.get("MASARCH_MODEL") or DEFAULT_MODELS["ollama"]
+        self.model: str = _validate_model_id(raw_model)
+        raw_base = base_url or os.environ.get("OLLAMA_HOST") or os.environ.get("MASARCH_BASE_URL") or "http://127.0.0.1:11434"
+        self.base_url = raw_base.rstrip("/")
+        if not self.base_url.endswith("/v1"):
+            self.base_url = f"{self.base_url}/v1"
+
+    @property
+    def name(self) -> str:
+        return f"ollama:{self.model}"
+
+    def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        data = _post(
+            f"{self.base_url}/chat/completions",
+            {"model": self.model, "temperature": 0, "response_format": {"type": "json_object"},
+             "messages": [{"role": "system", "content": system + "\nRespond with JSON only."},
+                          {"role": "user", "content": user}]},
+            {},
+        )
+        return extract_json(data["choices"][0]["message"]["content"])
+
+
+class OpenAICompatLLM:
+    """Generic OpenAI-compatible endpoint (vLLM, LiteLLM, LM Studio, Azure/enterprise gateway)."""
+
+    provider = "openai_compat"
+
+    def __init__(self, model: str | None = None, base_url: str | None = None, api_key: str | None = None):
+        raw_model = model or os.environ.get("MASARCH_MODEL") or DEFAULT_MODELS["openai_compat"]
+        self.model: str = _validate_model_id(raw_model)
+        self.base_url = (base_url or os.environ.get("MASARCH_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "").rstrip("/")
+        if not self.base_url:
+            raise LLMError("Set MASARCH_BASE_URL (e.g. http://127.0.0.1:8000/v1) for --provider openai_compat")
+        self.api_key = api_key or os.environ.get("MASARCH_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+
+    @property
+    def name(self) -> str:
+        return f"openai_compat:{self.model}"
+
+    def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        headers = {"authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        data = _post(
+            f"{self.base_url}/chat/completions",
+            {"model": self.model, "temperature": 0, "response_format": {"type": "json_object"},
+             "messages": [{"role": "system", "content": system + "\nRespond with JSON only."},
+                          {"role": "user", "content": user}]},
+            headers,
+        )
+        return extract_json(data["choices"][0]["message"]["content"])
+
+
 class CallableLLM:
     """Wrap any ``(system, user) -> dict|str`` callable (used by tests and embedding hosts)."""
 
     def __init__(self, fn: Callable[[str, str], Any], name: str = "callable"):
-        self.fn, self.name = fn, name
+        self.fn, self._name = fn, name
+
+    @property
+    def name(self) -> str:
+        return self._name
 
     def complete_json(self, system: str, user: str) -> dict[str, Any]:
         out = self.fn(system, user)
@@ -241,13 +325,16 @@ PROVIDERS: dict[str, Callable[[str | None], LLM]] = {
     "anthropic": AnthropicLLM,
     "openai": OpenAILLM,
     "gemini": GeminiLLM,
+    "openrouter": OpenRouterLLM,
+    "ollama": OllamaLLM,
+    "openai_compat": OpenAICompatLLM,
 }
 
 
 def get_llm(provider: str = "auto", model: str | None = None) -> LLM | None:
     """Return an LLM client, or ``None`` for offline mode.
 
-    ``auto`` picks the first provider with an API key in the environment.
+    ``auto`` picks the first provider with an API key (or MASARCH_BASE_URL) in the environment.
     """
     provider = (provider or "auto").lower()
     if provider in ("offline", "none"):
@@ -256,6 +343,8 @@ def get_llm(provider: str = "auto", model: str | None = None) -> LLM | None:
         for p, envs in KEY_ENV.items():
             if any(os.environ.get(e) for e in envs):
                 return PROVIDERS[p](model)
+        if os.environ.get("MASARCH_BASE_URL"):
+            return OpenAICompatLLM(model)
         return None
     if provider not in PROVIDERS:
         raise LLMError(f"Unknown provider {provider!r}; choose from auto, offline, {', '.join(PROVIDERS)}")

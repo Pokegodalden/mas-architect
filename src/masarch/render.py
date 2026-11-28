@@ -202,6 +202,14 @@ def render_markdown(bp: Blueprint) -> str:
     if bp.cost_profile:
         out.append("### Cost & Token Profile")
         out.append(f"- **Estimated relative token budget:** `{bp.cost_profile.get('relative_token_multiplier', '—')}`")
+        tot_tok = bp.cost_profile.get("estimated_total_tokens")
+        usd_rng = bp.cost_profile.get("estimated_milestone_usd_range")
+        tasks_n = bp.cost_profile.get("assumed_tasks_per_milestone")
+        if tot_tok and usd_rng:
+            out.append(
+                f"- **Estimated milestone spend ({tasks_n or 5} tasks):** `{usd_rng}` "
+                f"(~`{int(tot_tok):,}` total tokens)"
+            )
         for tip in bp.cost_profile.get("routing_tips", []):
             out.append(f"- {_md_inline(tip)}")
         out.append("")

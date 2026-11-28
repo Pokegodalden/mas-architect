@@ -379,6 +379,70 @@ _EXT_LANG = {
 MAX_REPO_FILES = 5000
 
 
+_DEP_COMPONENT_RULES: list[tuple[str, str]] = [
+    (r"\b(stripe|braintree|adyen|paddle)\b", "payments"),
+    (r"\b(auth0|next-auth|clerk|passport|pyjwt|python-jose|oauthlib|better-auth)\b", "auth"),
+    (r"\b(sqlalchemy|psycopg|asyncpg|prisma|drizzle-orm|mongoose|typeorm|redis|pymongo)\b", "database"),
+    (r"\b(fastapi|flask|django|express|nestjs|hono|axum|actix-web|gin)\b", "backend_api"),
+    (r"\b(react|next|vue|nuxt|svelte|angular|tailwindcss)\b", "frontend"),
+    (r"\b(torch|pytorch|transformers|langchain|langgraph|openai|anthropic|pydantic-ai|vllm)\b", "ml_model"),
+    (r"\b(airflow|dagster|prefect|pyspark|dbt-core|polars)\b", "data_pipeline"),
+    (r"\b(elasticsearch|opensearch|meilisearch|typesense)\b", "search"),
+    (r"\b(websockets|socket\.io|pusher)\b", "realtime"),
+]
+
+
+def _scan_manifest_signals(root: Path) -> tuple[set[str], set[str], set[str], bool]:
+    """Extract (components, languages, compliance, is_monorepo) from top-level manifest files."""
+    comps: set[str] = set()
+    langs: set[str] = set()
+    compliance: set[str] = set()
+    is_monorepo = False
+
+    manifest_Text_blobs: list[str] = []
+    for rel in (
+        "pyproject.toml", "requirements.txt", "Pipfile",
+        "package.json", "pnpm-workspace.yaml", "turbo.json",
+        "go.mod", "Cargo.toml",
+    ):
+        mp = root / rel
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                txt = read_bounded_file(mp, 64_000, allow_symlink=False)
+                manifest_Text_blobs.append(txt)
+                if rel in ("pnpm-workspace.yaml", "turbo.json"):
+                    is_monorepo = True
+                elif rel == "package.json" and '"workspaces"' in txt:
+                    is_monorepo = True
+                elif rel == "Cargo.toml" and "[workspace]" in txt:
+                    is_monorepo = True
+                elif rel == "go.mod":
+                    langs.add("go")
+                elif rel == "Cargo.toml":
+                    langs.add("rust")
+            except (OSError, ValueError):
+                pass
+
+    # Also inspect existing repo governance docs (AGENTS.md / CLAUDE.md / GEMINI.md / SECURITY.md) for compliance cues
+    for doc_name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "SECURITY.md"):
+        dp = root / doc_name
+        if dp.is_file() and not dp.is_symlink():
+            try:
+                doc_txt = read_bounded_file(dp, 32_000, allow_symlink=False)
+                for comp_key, pat in COMPLIANCE.items():
+                    if _has(pat, doc_txt):
+                        compliance.add(comp_key)
+            except (OSError, ValueError):
+                pass
+
+    combined = "\n".join(manifest_Text_blobs)
+    if combined:
+        for pat, comp in _DEP_COMPONENT_RULES:
+            if re.search(pat, combined, re.I):
+                comps.add(comp)
+    return comps, langs, compliance, is_monorepo
+
+
 def inspect_repo(repo_path: str) -> dict[str, Any]:
     """Inspect an existing repository to extract ground-truth project signals."""
     root = Path(repo_path).expanduser().resolve()
@@ -390,8 +454,11 @@ def inspect_repo(repo_path: str) -> dict[str, Any]:
     scanned_files = 0
     has_tests = False
     has_ci = (root / ".github" / "workflows").is_dir() or (root / ".gitlab-ci.yml").is_file()
-    components: set[str] = set()
+    manifest_comps, manifest_langs, manifest_compliance, is_monorepo = _scan_manifest_signals(root)
+    components: set[str] = set(manifest_comps)
     subpackages: set[str] = set()
+    for ml in manifest_langs:
+        lang_counts[ml] = lang_counts.get(ml, 0) + 3
 
     for dirpath, dirs, files in os.walk(root, followlinks=False):
         cur_dir = Path(dirpath)
@@ -406,7 +473,7 @@ def inspect_repo(repo_path: str) -> dict[str, Any]:
                 has_tests = True
             if (
                 len(rel_dir.parts) == 1
-                and rel_dir.parts[0] in ("apps", "services", "packages", "modules")
+                and rel_dir.parts[0] in ("apps", "services", "packages", "modules", "crates")
                 and _SAFE_SUBPKG_RE.fullmatch(d)
             ):
                 subpackages.add(d)
@@ -446,13 +513,17 @@ def inspect_repo(repo_path: str) -> dict[str, Any]:
         out["languages"] = langs
     if components or subpackages:
         out["components"] = sorted(components | subpackages)
+    if manifest_compliance:
+        out["compliance"] = sorted(manifest_compliance)
+    if manifest_compliance or "payments" in components:
+        out["risk"] = "high"
     if has_tests or has_ci:
         out["verifiability"] = "high"
     if code_files >= 150 or len(subpackages) >= 4:
         out["size"] = "high"
-    elif code_files <= 25 and len(subpackages) <= 1:
+    elif code_files <= 25 and len(subpackages) <= 1 and not is_monorepo:
         out["size"] = "low"
-    if len(subpackages) >= 3:
+    if len(subpackages) >= 3 or (is_monorepo and len(subpackages) >= 2):
         out["parallelizability"] = "high"
     return out
 

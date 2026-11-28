@@ -32,11 +32,15 @@ MODEL_HINTS: list[tuple[str, tuple[str, str, str]]] = [
     (r"mythos", ("anthropic", "high", "high")), (r"opus", ("anthropic", "high", "high")),
     (r"sonnet", ("anthropic", "high", "medium")), (r"haiku", ("anthropic", "low", "low")),
     (r"claude", ("anthropic", "high", "medium")),
-    (r"gpt-?\d[\w.]{0,30}-?(nano)", ("openai", "low", "low")), (r"gpt-?\d[\w.]{0,30}-?(mini)", ("openai", "medium", "low")),
+    (r"gpt-?\d[\w.]{0,30}-?(nano)", ("openai", "low", "low")),
+    (r"gpt-?\d[\w.]{0,30}-?(mini)|o[34]-mini", ("openai", "medium", "low")),
     (r"\bo\d(-pro)?\b|gpt-?5", ("openai", "high", "high")), (r"gpt-?4", ("openai", "medium", "medium")),
     (r"codex", ("openai", "high", "medium")), (r"gpt|openai", ("openai", "medium", "medium")),
-    (r"gemini[\w.\- ]{0,40}(flash[- ]?lite)", ("google", "low", "low")), (r"gemini[\w.\- ]{0,40}flash", ("google", "medium", "low")),
-    (r"gemini[\w.\- ]{0,40}(pro|ultra)", ("google", "high", "medium")), (r"gemini", ("google", "medium", "medium")),
+    (r"gemini[\w.\- ]{0,40}(flash[- ]?lite)", ("google", "low", "low")),
+    (r"gemini[\w.\- ]{0,40}flash", ("google", "medium", "low")),
+    (r"gemini[\w.\- ]{0,40}(pro|ultra|carbon)|\bcarbon\b", ("google", "high", "medium")),
+    (r"gemini", ("google", "medium", "medium")),
+    (r"deepseek[-_ ]?r1|qwen3[-\w]*235b|llama[-_ ]?4[-\w]*maverick", ("other", "high", "low")),
     (r"deepseek|qwen|kimi|glm|mistral|llama|gemma|phi", ("other", "medium", "low")),
     (r"ollama|local|lm ?studio|vllm", ("local", "low", "low")),
 ]
@@ -220,14 +224,23 @@ def discover() -> tuple[list[Agent], set[str]]:
         if any(shutil.which(b, path=safe_path) for b in bins):
             found.append(_normalise({"name": name, "kind": "coding_agent", "provider": prov,
                                      "max_parallel": 4, "notes": "discovered on PATH"}, "discovered"))
-    defaults = {"anthropic": [("claude-opus", "high", "high"), ("claude-haiku", "low", "low")],
-                "openai": [("gpt-5", "high", "high"), ("gpt-5-mini", "medium", "low")],
-                "gemini": [("gemini-pro", "high", "medium"), ("gemini-flash", "medium", "low")]}
+    defaults = {
+        "anthropic": [("claude-opus", "high", "high"), ("claude-haiku", "low", "low")],
+        "openai": [("gpt-5", "high", "high"), ("gpt-5-mini", "medium", "low")],
+        "gemini": [("gemini-pro", "high", "medium"), ("gemini-flash", "medium", "low")],
+        "openrouter": [("deepseek-r1", "high", "low"), ("qwen3-coder", "medium", "low")],
+    }
     for prov, envs in KEY_ENV.items():
         if any(os.environ.get(e) for e in envs):
-            for model, strength, cost in defaults[prov]:
+            for model, strength, cost in defaults.get(prov, []):
                 found.append(_normalise({"name": f"{model} (API)", "model": model, "strength": strength, "cost_tier": cost,
                                          "max_parallel": 8, "notes": f"API key found for {prov}"}, "discovered"))
+    if shutil.which("ollama", path=safe_path) or os.environ.get("OLLAMA_HOST"):
+        found.append(_normalise({
+            "name": "ollama-local", "model": os.environ.get("MASARCH_MODEL", "qwen3:8b"),
+            "provider": "local", "strength": "medium", "cost_tier": "low",
+            "max_parallel": 2, "notes": "local Ollama runtime discovered",
+        }, "discovered"))
     installed = _installed_frameworks_safe()
     return found, installed
 
