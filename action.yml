@@ -1,0 +1,71 @@
+name: "MAS Architect Validate"
+description: "Audit mas.yaml, prompts, AGENTS.md, and SKILL.md for MAST failure modes, privilege leaks, and repo drift."
+author: "Pokegodalden"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Path to mas.yaml or MAS scaffold directory"
+    required: false
+    default: "."
+  repo:
+    description: "Optional repository path to check for live repo-vs-config drift"
+    required: false
+    default: ""
+  strict:
+    description: "Treat warnings as non-zero exit failures ('true' or 'false')"
+    required: false
+    default: "false"
+  sarif_file:
+    description: "Output path for SARIF 2.1.0 report (set empty to skip SARIF file generation)"
+    required: false
+    default: "mas-architect.sarif"
+  upload_sarif:
+    description: "Automatically upload SARIF results to GitHub Code Scanning ('true' or 'false')"
+    required: false
+    default: "false"
+  python_version:
+    description: "Python version used to run mas-architect"
+    required: false
+    default: "3.12"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python_version }}
+
+    - name: Install mas-architect
+      shell: bash
+      run: python -m pip install --quiet "${{ github.action_path }}"
+
+    - name: Run MAS validation (terminal summary)
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_SARIF: ${{ inputs.sarif_file }}
+      run: |
+        set -euo pipefail
+        ARGS=("validate" "$INPUT_TARGET")
+        if [ -n "$INPUT_REPO" ]; then
+          ARGS+=("--repo" "$INPUT_REPO")
+        fi
+        if [ "$INPUT_STRICT" = "true" ]; then
+          ARGS+=("--strict")
+        fi
+        if [ -n "$INPUT_SARIF" ]; then
+          mas-architect "${ARGS[@]}" --format sarif -o "$INPUT_SARIF" || true
+        fi
+        mas-architect "${ARGS[@]}" --format text
+
+    - name: Upload SARIF to GitHub Security
+      if: ${{ always() && inputs.upload_sarif == 'true' && inputs.sarif_file != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif_file }}

@@ -1,22 +1,22 @@
 ---
 name: mas-architect
-description: Design a multi-agent system (MAS) blueprint from any project idea (vague prompt to full PRD/URD folder) and a roster of available agents. Outputs architecture rationale, Mermaid topology, agent-to-role assignments, autonomy/approval gates, framework recommendation, normalized PRD, clarifying questions, and a runnable scaffold.
+description: Design, lint, diff, and sync Multi-Agent System (MAS) blueprints and scaffolds from any project idea or brownfield repository. Outputs architecture rationale, Mermaid/HTML topology, role assignments, autonomy/approval gates, concrete token & USD cost estimates, SARIF/MAST validation, and runnable scaffolds.
 ---
 
 # mas-architect Skill
 
-Use this skill when the user wants to plan, design, or scaffold a multi-agent system for developing a software or research project.
+Use this skill whenever the user wants to:
+1. Plan, design, or scaffold a multi-agent system (`plan`).
+2. Audit or lint an existing `mas.yaml`, `AGENTS.md`, or `SKILL.md` setup for MAST failure modes, privilege leaks, or repo drift (`validate`).
+3. Preview or safely apply updates after editing `mas.yaml` (`diff` / `sync`).
 
-## Why CLI + Skill (instead of MCP)
-`mas-architect` ships as a lightweight Python package + CLI wrapped by this `SKILL.md`. Calling the CLI uses ~200 tokens instead of tens of thousands of tokens of MCP tool schemas, works identically across Claude Code, Codex, Gemini CLI, Cursor, and Antigravity, and runs fully offline with deterministic scoring.
+## Invoking the CLI (Installed or Zero-Install Fallback)
+Run `mas-architect ...` directly if on `PATH`; otherwise run `uvx --from mas-architect mas-architect ...` or `pipx run mas-architect ...`.
 
-## Workflow
+## Day-1 Workflow: Plan & Scaffold
 
-1. **Gather inputs** from the user's message or workspace:
-   - **Idea**: raw text, a single file (`PRD.md`), or a folder of spec docs (`docs/`).
-   - **Available agents**: a YAML/JSON roster (`--agents`), free text (`--agents-text`), and/or environment discovery (`--discover`).
-
-2. **Run the planner** (offline deterministic mode works without API keys; `--provider auto` uses any available Anthropic/OpenAI/Gemini key for semantic refinement):
+1. **Gather inputs** from the user's prompt and workspace (`PRD.md`, `docs/`, `--repo .`, roster YAML or `--agents-text`).
+2. **Generate blueprint & scaffold**:
    ```bash
    mas-architect plan <idea-or-path> \
      --agents roster.yaml \
@@ -26,17 +26,23 @@ Use this skill when the user wants to plan, design, or scaffold a multi-agent sy
      --format md \
      --scaffold ./mas-scaffold
    ```
-   Or with a free-text roster:
+   *(Pass `--format html -o blueprint.html` when the user wants a rich interactive visual dashboard.)*
+3. **Handle vague ideas**: Ask blocking clarifying questions from Section 6, save answers into `overrides.yaml` (or use `--interactive`), and re-run with `--overrides overrides.yaml`.
+
+## Day-2+ Workflow: Validate, Diff & Sync
+
+1. **Validate MAST & privilege invariants** (locally or in CI):
    ```bash
-   mas-architect plan "Build a multi-tenant SaaS billing dashboard in TypeScript" \
-     --agents-text "Claude Opus for planning & review; Claude Sonnet for coding; Gemini Flash for read-only research" \
-     --scaffold ./mas-scaffold
+   mas-architect validate ./mas-scaffold --repo .
+   mas-architect validate ./mas-scaffold --format sarif -o mas-results.sarif
    ```
-
-3. **Handle vague ideas**:
-   - Inspect Section 6 (*Clarifying Questions*) of the output.
-   - Ask the user the blocking (priority 1) questions, save their answers into an `overrides.yaml` file (or pass `--interactive`), and re-run `mas-architect plan ... --overrides overrides.yaml`.
-
-4. **Review & hand off**:
-   - Present the Mermaid diagram, architecture rationale, agent assignments with autonomy gates, and framework justification.
-   - Point the user to the generated scaffold directory (`mas.yaml`, `SPEC.md`, `PLAN.md`, `DECISIONS.md`, `prompts/`, and `main.py` or `AGENTS.md` + `worktrees.sh`).
+2. **Evolve `mas.yaml` safely**:
+   - Edit the concise declarative `mas.yaml` (roles, models, autonomy, overlays, framework).
+   - Preview changes without touching user-edited files:
+     ```bash
+     mas-architect diff ./mas-scaffold
+     ```
+   - Apply updates (preserving `<!-- masarch:custom -->` sections inside `prompts/*.md` and `AGENTS.md`):
+     ```bash
+     mas-architect sync ./mas-scaffold
+     ```

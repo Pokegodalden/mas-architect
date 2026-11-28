@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
 
 permissions:
@@ -27,8 +27,12 @@ jobs:
         run: mypy src
       - name: Run pytest suite
         run: pytest -v
-      - name: Smoke-test CLI & strict mode
+      - name: Smoke-test lifecycle CLI (plan -> validate -> diff -> sync -> html)
         run: |
           mas-architect --version
           mas-architect plan examples/prd_fintech.md --agents examples/roster.yaml --provider offline --strict --scaffold /tmp/ci-scaffold
+          mas-architect validate /tmp/ci-scaffold --format sarif -o /tmp/ci-scaffold/mas.sarif
+          mas-architect diff /tmp/ci-scaffold --exit-code
+          mas-architect sync /tmp/ci-scaffold
+          mas-architect plan examples/prd_fintech.md --agents examples/roster.yaml --provider offline --format html -o /tmp/ci-blueprint.html
           python /tmp/ci-scaffold/main.py --dry-run
